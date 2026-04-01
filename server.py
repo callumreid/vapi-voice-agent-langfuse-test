@@ -257,9 +257,10 @@ def _build_spans(message: dict, call: dict) -> list[dict]:
             ))
             # Provider selection sub-span (TRACE-10)
             selection_span_id = format(uuid.uuid4().int & 0xFFFFFFFFFFFFFFFF, "016x")
+            sel_end_ns = span_start_ns + int(0.01 * 1_000_000_000)  # 10ms duration
             spans.append(_make_span(
                 trace_id, selection_span_id, span_id,
-                "stt.provider_selection", span_start_ns, span_start_ns + 1000,
+                "stt.provider_selection", span_start_ns, sel_end_ns,
                 {
                     "stt.selectedProvider": "vapi",
                     "stt.providerType": "hosted_platform",
@@ -268,7 +269,7 @@ def _build_spans(message: dict, call: dict) -> list[dict]:
 
         elif role in ("bot", "assistant"):
             next_role = messages[i + 1].get("role", "") if i + 1 < len(messages) else ""
-            finish_reason = "tool_calls" if next_role == "tool_calls" else "stop"
+            finish_reason = "tool_calls" if next_role in ("tool_calls", "tool-calls") else "stop"
 
             llm_ttfb = 0.6
             llm_span_id = format(uuid.uuid4().int & 0xFFFFFFFFFFFFFFFF, "016x")
