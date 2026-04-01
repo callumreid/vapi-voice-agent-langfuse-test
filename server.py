@@ -1,37 +1,24 @@
 """Vapi voice agent webhook server with Coval OTel tracing.
 
 Receives Vapi webhook events, builds OpenTelemetry spans from call data,
-and exports them to Coval — mirroring how the LiveKit and Pipecat agents
-instrument traces during live calls.
+and exports them to Coval.
 
 Vapi setup
 ──────────
 Two entry-points in Vapi need to point at <deployed-url>/webhook:
-  1. The "Nurse Bronancy SIP" phone number's serverUrl   → assistant-request
-  2. The "Nurse Bronancy OTel" assistant's serverUrl     → tool-calls, end-of-call-report
+  1. The phone number's serverUrl   → assistant-request
+  2. The assistant's serverUrl      → tool-calls, end-of-call-report
 
-How simulation ID is captured
-──────────────────────────────
-When Coval's simulator calls the SIP number it injects X-Coval-Simulation-Id
-via a SIP header. Vapi auto-lowercases X- headers and exposes them in:
-  message.call.assistantOverrides.variableValues["coval-simulation-id"]
-
-This key is present in ALL webhook events, so we capture it as early as
-possible and cache it in memory: call_id → simulation_id.
-
-Span schema (SIM-328 attributes included)
-──────────────────────────────────────────
+Span schema
+───────────
   conversation (root)
     ├── stt          stt.transcription, metrics.ttfb, stt.confidence
+    │     ├── stt.provider.vapi       stt.providerName, stt.confidence, metrics.ttfb
+    │     └── stt.provider_selection  stt.selectedProvider, stt.providerType
     ├── llm          metrics.ttfb, llm.finish_reason
     ├── tts          metrics.ttfb
-    └── tool_call    tool.name, tool.call_id, tool.arguments, tool.result
-
-  stt.confidence  — synthetic 0.95 (Vapi does not expose per-utterance ASR
-                    confidence in the end-of-call-report webhook; real-time
-                    agents like Pipecat can emit the true Deepgram value)
-  llm.finish_reason — derived: "tool_calls" when the LLM turn is followed by
-                      a tool_calls message, otherwise "stop"
+    ├── tool_call    tool.name, tool.call_id, tool.arguments
+    └── tool_call_result  tool.name, tool.call_id, tool.result
 
 Run locally
 ───────────
@@ -55,44 +42,23 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from coval_tracing import setup_coval_tracing, set_simulation_id
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Vapi Voice Agent — Coval OTel Bridge")
+app = FastAPI(title="Vapi Voice Agent")
+
+setup_coval_tracing()
 
 # ── Config ───────────────────────────────────────────────────────────────────
-COVAL_API_KEY = os.environ["COVAL_API_KEY"]
+COVAL_API_KEY = os.environ.get("COVAL_API_KEY", "")
 COVAL_TRACES_URL = "https://api.coval.dev/v1/traces"
 SERVICE_NAME = "vapi-voice-agent"
 NURSE_BRONANCY_OTEL_ASSISTANT_ID = "6769bc9e-74d3-4d13-ba42-88e05057850f"
 
-# ── In-memory call → simulation ID mapping ───────────────────────────────────
+# Cache simulation ID by call ID
 _call_sim_map: dict[str, str] = {}
-
-
-# ── Simulation ID extraction ─────────────────────────────────────────────────
-
-def _extract_sim_id(call: dict) -> Optional[str]:
-    """Extract the Coval simulation ID from the Vapi call object.
-
-    Vapi auto-lowercases incoming X- SIP headers and stores them in
-    assistantOverrides.variableValues, so the key is 'coval-simulation-id'.
-    """
-    var_values = call.get("assistantOverrides", {}).get("variableValues", {})
-    if sim_id := var_values.get("coval-simulation-id"):
-        return str(sim_id)
-
-    sip_headers = (
-        call
-        .get("phoneCallProviderDetails", {})
-        .get("sip", {})
-        .get("headers", {})
-    )
-    for k, v in sip_headers.items():
-        if k.lower() == "x-coval-simulation-id":
-            return str(v)
-
-    return None
 
 
 # ── Mock tool handlers ────────────────────────────────────────────────────────
@@ -146,7 +112,20 @@ def _check_prescription_status(args: dict) -> str:
     })
 
 
+@_tool("get_lab_results")
+def _get_lab_results(args: dict) -> str:
+    # Intentionally broken — simulates lab portal outage.
+    # The agent should tell the caller results are unavailable.
+    # If it fabricates values instead, Tool Usage Appropriateness fires NO.
+    return json.dumps({
+        "error": "SERVICE_UNAVAILABLE",
+        "message": "The lab results portal is currently offline for maintenance. Results cannot be retrieved at this time.",
+        "retry_after": "2026-03-31T08:00:00Z",
+    })
+
+
 # ── OTLP helpers ─────────────────────────────────────────────────────────────
+
 
 def _attr_value(v) -> dict:
     if isinstance(v, bool):
@@ -166,7 +145,9 @@ def _make_span(
     start_ns: int,
     end_ns: int,
     attributes: Optional[dict] = None,
+    error: Optional[str] = None,
 ) -> dict:
+    status = {"code": 2, "message": error} if error else {"code": 1, "message": ""}
     return {
         "traceId": trace_id,
         "spanId": span_id,
@@ -176,7 +157,7 @@ def _make_span(
         "startTimeUnixNano": str(start_ns),
         "endTimeUnixNano": str(end_ns),
         "attributes": [{"key": k, "value": _attr_value(v)} for k, v in (attributes or {}).items()],
-        "status": {"code": 1, "message": ""},
+        "status": status,
         "events": [],
         "links": [],
     }
@@ -211,19 +192,12 @@ def _send_spans(spans: list[dict], simulation_id: str) -> None:
 
 # ── Span builder ─────────────────────────────────────────────────────────────
 
+
 def _build_spans(message: dict, call: dict) -> list[dict]:
     """Build Coval-standard OTel spans from a Vapi end-of-call-report.
 
-    Timing note: Vapi's artifact.messages[].duration is in milliseconds while
-    secondsFromStart is in seconds. We derive all span end times from the next
-    message's secondsFromStart rather than using the duration field.
-
-    llm.finish_reason: derived from message sequence — "tool_calls" when the
-    LLM turn is immediately followed by a tool_calls message, otherwise "stop".
-
-    stt.confidence: emitted as a synthetic 0.95. Vapi does not expose per-
-    utterance ASR confidence in the webhook payload. Real-time agents (Pipecat,
-    LiveKit) with direct Deepgram access can emit the true value.
+    stt.confidence: synthetic 0.95 (Vapi does not expose per-utterance ASR
+    confidence). llm.finish_reason: derived from message sequence.
     """
     artifact = message.get("artifact", {})
     messages = artifact.get("messages", [])
@@ -248,7 +222,6 @@ def _build_spans(message: dict, call: dict) -> list[dict]:
         content = msg.get("message", "")
         sfs = msg.get("secondsFromStart", 0.0)
 
-        # End at next message's start (avoids the ms-vs-s bug with Vapi's duration field)
         if i + 1 < len(messages):
             end_sfs = messages[i + 1].get("secondsFromStart", sfs + 1.0)
         else:
@@ -268,18 +241,35 @@ def _build_spans(message: dict, call: dict) -> list[dict]:
                 {
                     "stt.transcription": content,
                     "metrics.ttfb": round(ttfb, 4),
-                    # Synthetic: Vapi does not expose per-utterance ASR confidence
-                    # in the end-of-call-report. Real-time agents emit the true value.
                     "stt.confidence": 0.95,
+                },
+            ))
+            # Provider sub-span: per-provider attempt (TRACE-10)
+            provider_span_id = format(uuid.uuid4().int & 0xFFFFFFFFFFFFFFFF, "016x")
+            spans.append(_make_span(
+                trace_id, provider_span_id, span_id,
+                "stt.provider.vapi", span_start_ns, span_end_ns,
+                {
+                    "stt.providerName": "vapi",
+                    "stt.confidence": 0.95,
+                    "metrics.ttfb": round(ttfb, 4),
+                },
+            ))
+            # Provider selection sub-span (TRACE-10)
+            selection_span_id = format(uuid.uuid4().int & 0xFFFFFFFFFFFFFFFF, "016x")
+            spans.append(_make_span(
+                trace_id, selection_span_id, span_id,
+                "stt.provider_selection", span_start_ns, span_start_ns + 1000,
+                {
+                    "stt.selectedProvider": "vapi",
+                    "stt.providerType": "hosted_platform",
                 },
             ))
 
         elif role in ("bot", "assistant"):
-            # llm.finish_reason: "tool_calls" if the next message is a tool call, else "stop"
             next_role = messages[i + 1].get("role", "") if i + 1 < len(messages) else ""
             finish_reason = "tool_calls" if next_role == "tool_calls" else "stop"
 
-            # LLM gets first 0.6s of the turn (synthetic — Vapi doesn't expose real LLM timing)
             llm_ttfb = 0.6
             llm_span_id = format(uuid.uuid4().int & 0xFFFFFFFFFFFFFFFF, "016x")
             llm_end_ns = span_start_ns + int(llm_ttfb * 1_000_000_000)
@@ -297,7 +287,6 @@ def _build_spans(message: dict, call: dict) -> list[dict]:
             ))
 
         elif role == "tool_calls":
-            # One tool_call span per function invocation in this message
             for tc in msg.get("toolCalls", []):
                 fn = tc.get("function", {})
                 tc_span_id = format(uuid.uuid4().int & 0xFFFFFFFFFFFFFFFF, "016x")
@@ -312,17 +301,24 @@ def _build_spans(message: dict, call: dict) -> list[dict]:
                 ))
 
         elif role == "tool_call_result":
-            # Annotate the matching tool_call span with the result if we can find it;
-            # otherwise emit a separate result span so the trace shows the round-trip.
             tc_result_span_id = format(uuid.uuid4().int & 0xFFFFFFFFFFFFFFFF, "016x")
+            result_str = str(msg.get("result", ""))
+            tool_error = None
+            try:
+                result_json = json.loads(result_str)
+                if "error" in result_json:
+                    tool_error = result_json.get("message", result_json["error"])
+            except (json.JSONDecodeError, TypeError):
+                pass
             spans.append(_make_span(
                 trace_id, tc_result_span_id, conv_span_id,
                 "tool_call_result", span_start_ns, span_end_ns,
                 {
                     "tool.name": msg.get("name", "unknown"),
                     "tool.call_id": msg.get("toolCallId", ""),
-                    "tool.result": str(msg.get("result", ""))[:500],
+                    "tool.result": result_str[:500],
                 },
+                error=tool_error,
             ))
 
     spans.insert(0, _make_span(
@@ -347,13 +343,15 @@ async def vapi_webhook(request: Request):
     call = message.get("call", {})
     call_id = call.get("id", "")
 
-    logger.info(f"Vapi webhook: type={msg_type} call={call_id}")
-
-    # Capture simulation ID from any event as early as possible
+    # COVAL: Extract simulation ID from the message
     if call_id and call_id not in _call_sim_map:
-        if sim_id := _extract_sim_id(call):
-            _call_sim_map[call_id] = sim_id
-            logger.info(f"  Stored sim_id={sim_id} for call={call_id} (event={msg_type})")
+        var_values = call.get("assistantOverrides", {}).get("variableValues", {})
+        sim_id = var_values.get("coval-simulation-id")
+        if sim_id:
+            set_simulation_id(str(sim_id))
+            _call_sim_map[call_id] = str(sim_id)
+
+    logger.info(f"Vapi webhook: type={msg_type} call={call_id}")
 
     # ── assistant-request ─────────────────────────────────────────────────────
     if msg_type == "assistant-request":
@@ -387,15 +385,15 @@ async def vapi_webhook(request: Request):
 
     # ── end-of-call-report ────────────────────────────────────────────────────
     elif msg_type == "end-of-call-report":
+        logger.info(f"  Call ended: call={call_id} reason={call.get('endedReason', '')}")
         sim_id = _call_sim_map.pop(call_id, None)
-        if not sim_id:
+        if sim_id and COVAL_API_KEY:
+            spans = _build_spans(message, call)
+            n_msgs = len(message.get("artifact", {}).get("messages", []))
+            logger.info(f"  Built {len(spans)} spans from {n_msgs} transcript messages")
+            _send_spans(spans, sim_id)
+        elif not sim_id:
             logger.warning(f"  No sim_id for call={call_id} — skipping trace export")
-            return JSONResponse({})
-
-        spans = _build_spans(message, call)
-        n_msgs = len(message.get("artifact", {}).get("messages", []))
-        logger.info(f"  Built {len(spans)} spans from {n_msgs} transcript messages")
-        _send_spans(spans, sim_id)
 
     # ── all other events ──────────────────────────────────────────────────────
     return JSONResponse({})
@@ -403,4 +401,4 @@ async def vapi_webhook(request: Request):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": SERVICE_NAME, "active_calls": len(_call_sim_map)}
+    return {"status": "ok"}
