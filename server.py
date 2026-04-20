@@ -23,13 +23,15 @@ Span schema
 Run locally
 ───────────
   pip install -r requirements.txt
-  COVAL_API_KEY=... uvicorn server:app --port 8000 --reload
+  COVAL_API_KEY=... COVAL_API_KEY_CAL_DEMO=... COVAL_API_KEY_DDBD=... \
+    uvicorn server:app --port 8000 --reload
 
 Deploy to Fly.io
 ────────────────
   fly deploy
 """
 
+import base64
 import json
 import logging
 import os
@@ -38,11 +40,11 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-import httpx
+import requests
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from coval_tracing import setup_coval_tracing, set_simulation_id
+from coval_tracing import export_otlp_payload, has_coval_api_keys, setup_coval_tracing, set_simulation_id
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
@@ -52,10 +54,18 @@ app = FastAPI(title="Vapi Voice Agent")
 setup_coval_tracing()
 
 # ── Config ───────────────────────────────────────────────────────────────────
-COVAL_API_KEY = os.environ.get("COVAL_API_KEY", "")
-COVAL_TRACES_URL = "https://api.coval.dev/v1/traces"
 SERVICE_NAME = "vapi-voice-agent"
 NURSE_BRONANCY_OTEL_ASSISTANT_ID = "6769bc9e-74d3-4d13-ba42-88e05057850f"
+
+# Langfuse OTel export — lets the Coval LangfuseAdapter pull these same spans
+# back from Langfuse to exercise the TRACE-39 import path end-to-end.
+LANGFUSE_PUBLIC_KEY = os.environ.get("LANGFUSE_PUBLIC_KEY", "").strip()
+LANGFUSE_SECRET_KEY = os.environ.get("LANGFUSE_SECRET_KEY", "").strip()
+LANGFUSE_HOST = os.environ.get("LANGFUSE_HOST", "https://us.cloud.langfuse.com").rstrip("/")
+# Setting this to "1" disables the direct Coval OTLP export so the importer's
+# idempotency check (skip when native Coval spans already exist) doesn't
+# short-circuit a Langfuse import E2E test.
+SKIP_COVAL_DIRECT_TRACES = os.environ.get("SKIP_COVAL_DIRECT_TRACES", "").strip() == "1"
 
 # Cache simulation ID by call ID
 _call_sim_map: dict[str, str] = {}
@@ -163,8 +173,8 @@ def _make_span(
     }
 
 
-def _send_spans(spans: list[dict], simulation_id: str) -> None:
-    payload = {
+def _build_otlp_payload(spans: list[dict]) -> dict:
+    return {
         "resourceSpans": [{
             "resource": {
                 "attributes": [{"key": "service.name", "value": {"stringValue": SERVICE_NAME}}]
@@ -175,29 +185,56 @@ def _send_spans(spans: list[dict], simulation_id: str) -> None:
             }],
         }]
     }
+
+
+def _send_spans(spans: list[dict], simulation_id: str) -> None:
+    payload = _build_otlp_payload(spans)
+    if export_otlp_payload(payload, simulation_id):
+        logger.info(f"Exported {len(spans)} spans for sim {simulation_id}")
+    else:
+        logger.error(f"Coval trace export failed for simulation_id={simulation_id}")
+
+
+def _send_to_langfuse(spans: list[dict], simulation_id: str) -> None:
+    if not (LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY):
+        return
+    payload = _build_otlp_payload(spans)
+    auth = base64.b64encode(f"{LANGFUSE_PUBLIC_KEY}:{LANGFUSE_SECRET_KEY}".encode()).decode()
+    url = f"{LANGFUSE_HOST}/api/public/otel/v1/traces"
     try:
-        resp = httpx.post(
-            COVAL_TRACES_URL,
+        response = requests.post(
+            url,
             json=payload,
-            headers={"x-api-key": COVAL_API_KEY, "X-Simulation-Id": simulation_id},
-            timeout=30,
+            headers={
+                "Authorization": f"Basic {auth}",
+                "Content-Type": "application/json",
+                "x-langfuse-ingestion-version": "4",
+            },
+            timeout=15,
         )
-        if resp.is_success:
-            logger.info(f"Exported {len(spans)} spans for sim {simulation_id}")
-        else:
-            logger.error(f"Coval trace export failed {resp.status_code}: {resp.text}")
-    except Exception as exc:
-        logger.error(f"Coval trace export exception: {exc}")
+    except requests.RequestException as exc:
+        logger.error(f"Langfuse export request failed for sim={simulation_id}: {exc}")
+        return
+    if response.ok:
+        logger.info(f"Exported {len(spans)} spans to Langfuse for sim {simulation_id}")
+    else:
+        logger.error(
+            f"Langfuse export failed for sim={simulation_id} status={response.status_code}: {response.text[:400]}"
+        )
 
 
 # ── Span builder ─────────────────────────────────────────────────────────────
 
 
-def _build_spans(message: dict, call: dict) -> list[dict]:
+def _build_spans(message: dict, call: dict, simulation_id: Optional[str] = None) -> list[dict]:
     """Build Coval-standard OTel spans from a Vapi end-of-call-report.
 
     stt.confidence: synthetic 0.95 (Vapi does not expose per-utterance ASR
     confidence). llm.finish_reason: derived from message sequence.
+
+    When simulation_id is passed, it is also attached to the root conversation
+    span as `langfuse.trace.metadata.simulation_output_id` so the Coval
+    LangfuseAdapter's precise correlation path (scan trace metadata) hits.
     """
     artifact = message.get("artifact", {})
     messages = artifact.get("messages", [])
@@ -322,13 +359,21 @@ def _build_spans(message: dict, call: dict) -> list[dict]:
                 error=tool_error,
             ))
 
+    root_attrs = {
+        "call.ended_reason": call.get("endedReason", ""),
+        "call.duration_seconds": duration_s,
+    }
+    if simulation_id:
+        # Langfuse promotes attributes with the `langfuse.trace.metadata.` prefix
+        # into trace-level metadata. The Coval LangfuseAdapter filters traces via
+        # trace.metadata.simulation_output_id, so setting it here enables precise
+        # correlation instead of the timestamp-window fallback.
+        root_attrs["langfuse.trace.metadata.simulation_output_id"] = simulation_id
+
     spans.insert(0, _make_span(
         trace_id, conv_span_id, "",
         "conversation", call_start_ns, call_end_ns,
-        {
-            "call.ended_reason": call.get("endedReason", ""),
-            "call.duration_seconds": duration_s,
-        },
+        root_attrs,
     ))
 
     return spans
@@ -388,13 +433,17 @@ async def vapi_webhook(request: Request):
     elif msg_type == "end-of-call-report":
         logger.info(f"  Call ended: call={call_id} reason={call.get('endedReason', '')}")
         sim_id = _call_sim_map.pop(call_id, None)
-        if sim_id and COVAL_API_KEY:
-            spans = _build_spans(message, call)
+        if not sim_id:
+            logger.warning(f"  No sim_id for call={call_id} — skipping trace export")
+        else:
+            spans = _build_spans(message, call, simulation_id=sim_id)
             n_msgs = len(message.get("artifact", {}).get("messages", []))
             logger.info(f"  Built {len(spans)} spans from {n_msgs} transcript messages")
-            _send_spans(spans, sim_id)
-        elif not sim_id:
-            logger.warning(f"  No sim_id for call={call_id} — skipping trace export")
+            if SKIP_COVAL_DIRECT_TRACES:
+                logger.info("  SKIP_COVAL_DIRECT_TRACES=1 — skipping direct Coval OTLP export")
+            elif has_coval_api_keys():
+                _send_spans(spans, sim_id)
+            _send_to_langfuse(spans, sim_id)
 
     # ── all other events ──────────────────────────────────────────────────────
     return JSONResponse({})

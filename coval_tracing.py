@@ -17,22 +17,27 @@
 # See: https://docs.coval.dev/traces
 
 import logging
+import json
 import os
 import threading
+import time
 from collections import deque
 from contextvars import ContextVar
 from typing import Deque, Dict, Optional, Sequence
 from uuid import uuid4
 
 from opentelemetry import trace
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
+import requests
 
 logger = logging.getLogger("coval_tracing")
 
 COVAL_API_KEY = os.environ.get("COVAL_API_KEY", "")
+COVAL_API_KEYS_JSON = os.environ.get("COVAL_API_KEYS_JSON", "")
+COVAL_API_KEYS_FILE = os.environ.get("COVAL_API_KEYS_FILE", "")
+COVAL_API_KEYS_REFRESH_SECONDS = max(float(os.environ.get("COVAL_API_KEYS_REFRESH_SECONDS", "30")), 0.0)
 COVAL_TRACES_ENDPOINT = "https://api.coval.dev/v1/traces"
 MAX_PREACTIVATION_BUFFER = 1024
 
@@ -46,6 +51,242 @@ _current_simulation_id: ContextVar[Optional[str]] = ContextVar(
 _current_buffer_key: ContextVar[Optional[str]] = ContextVar(
     "coval_buffer_key", default=None
 )
+
+
+class _ApiKeyStore:
+    """Loads Coval trace API keys from file, JSON, or env vars."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._cached_items: list[tuple[str, str]] = []
+        self._last_checked_at = 0.0
+        self._file_mtime: Optional[float] = None
+
+    def get_items(self) -> list[tuple[str, str]]:
+        with self._lock:
+            if COVAL_API_KEYS_FILE:
+                self._refresh_from_file_if_needed()
+                return list(self._cached_items)
+
+            if not self._cached_items:
+                self._cached_items = self._load_static_items()
+            return list(self._cached_items)
+
+    def _refresh_from_file_if_needed(self) -> None:
+        now = time.time()
+        if self._cached_items and now - self._last_checked_at < COVAL_API_KEYS_REFRESH_SECONDS:
+            return
+
+        self._last_checked_at = now
+        try:
+            stat = os.stat(COVAL_API_KEYS_FILE)
+        except OSError as exc:
+            if not self._cached_items:
+                logger.warning("Unable to read COVAL_API_KEYS_FILE=%s: %s", COVAL_API_KEYS_FILE, exc)
+            return
+
+        if self._file_mtime == stat.st_mtime and self._cached_items:
+            return
+
+        try:
+            with open(COVAL_API_KEYS_FILE, "r", encoding="utf-8") as handle:
+                parsed = json.load(handle)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to parse COVAL_API_KEYS_FILE=%s: %s", COVAL_API_KEYS_FILE, exc)
+            return
+
+        loaded = self._items_from_mapping(parsed, source="file")
+        if loaded:
+            self._cached_items = loaded
+            self._file_mtime = stat.st_mtime
+            logger.info("Loaded %d Coval trace API key(s) from %s", len(loaded), COVAL_API_KEYS_FILE)
+
+    def _load_static_items(self) -> list[tuple[str, str]]:
+        if COVAL_API_KEYS_JSON:
+            try:
+                parsed = json.loads(COVAL_API_KEYS_JSON)
+            except json.JSONDecodeError as exc:
+                logger.warning("Failed to parse COVAL_API_KEYS_JSON: %s", exc)
+            else:
+                loaded = self._items_from_mapping(parsed, source="json")
+                if loaded:
+                    return loaded
+
+        env_items: list[tuple[str, str]] = []
+        for env_name, raw_value in sorted(os.environ.items()):
+            if not env_name.startswith("COVAL_API_KEY_") or env_name.startswith("COVAL_API_KEYS_"):
+                continue
+            value = raw_value.strip()
+            suffix = env_name[len("COVAL_API_KEY_") :].strip()
+            if not suffix or not value:
+                continue
+            env_items.append((suffix.lower().replace("_", "-"), value))
+
+        if env_items:
+            return env_items
+
+        if COVAL_API_KEY.strip():
+            return [("default", COVAL_API_KEY.strip())]
+
+        return []
+
+    def _items_from_mapping(self, mapping: object, source: str) -> list[tuple[str, str]]:
+        if not isinstance(mapping, dict):
+            logger.warning("Ignoring %s Coval key config because it is not a JSON object", source)
+            return []
+
+        items: list[tuple[str, str]] = []
+        for raw_label, raw_value in mapping.items():
+            label = str(raw_label).strip()
+            value = str(raw_value).strip() if raw_value is not None else ""
+            if not label or not value:
+                continue
+            items.append((label, value))
+        return items
+
+
+_api_key_store = _ApiKeyStore()
+
+
+def _attr_value(value: object) -> dict:
+    if isinstance(value, bool):
+        return {"boolValue": value}
+    if isinstance(value, int):
+        return {"intValue": value}
+    if isinstance(value, float):
+        return {"doubleValue": value}
+    return {"stringValue": str(value)}
+
+
+def _span_to_otlp_resource_span(span: ReadableSpan) -> dict:
+    def attrs(attributes) -> list[dict]:
+        if not attributes:
+            return []
+        return [{"key": key, "value": _attr_value(value)} for key, value in attributes.items()]
+
+    def hex_id(id_int: int, length: int) -> str:
+        return format(id_int, f"0{length * 2}x") if id_int else ""
+
+    context = span.context
+    span_dict = {
+        "traceId": hex_id(context.trace_id, 16) if context else "",
+        "spanId": hex_id(context.span_id, 8) if context else "",
+        "parentSpanId": hex_id(span.parent.span_id, 8) if span.parent else "",
+        "name": span.name,
+        "kind": span.kind.value,
+        "startTimeUnixNano": str(span.start_time or 0),
+        "endTimeUnixNano": str(span.end_time or 0),
+        "attributes": attrs(span.attributes),
+        "status": {"code": span.status.status_code.value, "message": span.status.description or ""},
+        "events": [],
+        "links": [],
+    }
+
+    return {
+        "resource": {"attributes": attrs(span.resource.attributes) if span.resource else []},
+        "scopeSpans": [{
+            "scope": {"name": span.instrumentation_scope.name if span.instrumentation_scope else ""},
+            "spans": [span_dict],
+        }],
+    }
+
+
+def _spans_to_otlp_payload(spans: Sequence[ReadableSpan]) -> dict:
+    return {"resourceSpans": [_span_to_otlp_resource_span(span) for span in spans]}
+
+
+class _TraceKeyRouter:
+    """Selects the correct org-scoped Coval API key per simulation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._selected_label_by_simulation: dict[str, str] = {}
+
+    def has_keys(self) -> bool:
+        return bool(_api_key_store.get_items())
+
+    def export_payload(self, payload: dict, simulation_id: str) -> bool:
+        items = _api_key_store.get_items()
+        if not items:
+            logger.warning("No Coval trace API keys configured")
+            return False
+
+        configured = dict(items)
+        cached_label = self._selected_label_by_simulation.get(simulation_id)
+        if cached_label and cached_label in configured:
+            success, outcome = self._post_payload(payload, simulation_id, cached_label, configured[cached_label])
+            if success:
+                return True
+            if outcome != "mismatch":
+                return False
+            with self._lock:
+                self._selected_label_by_simulation.pop(simulation_id, None)
+
+        for label, api_key in items:
+            if label == cached_label:
+                continue
+            success, outcome = self._post_payload(payload, simulation_id, label, api_key)
+            if success:
+                with self._lock:
+                    self._selected_label_by_simulation[simulation_id] = label
+                logger.info("Selected Coval trace API key '%s' for simulation_id=%s", label, simulation_id)
+                return True
+            if outcome == "mismatch":
+                continue
+            return False
+
+        logger.error("No configured Coval trace API key matched simulation_id=%s", simulation_id)
+        return False
+
+    def _post_payload(self, payload: dict, simulation_id: str, label: str, api_key: str) -> tuple[bool, str]:
+        try:
+            response = requests.post(
+                COVAL_TRACES_ENDPOINT,
+                json=payload,
+                headers={"x-api-key": api_key, "X-Simulation-Id": simulation_id},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            logger.warning("Trace export request failed for key '%s': %s", label, exc)
+            return False, "retry"
+
+        if response.ok:
+            return True, "success"
+        if response.status_code in (401, 403, 404):
+            logger.debug(
+                "Trace export key '%s' did not match simulation_id=%s (status=%s)",
+                label,
+                simulation_id,
+                response.status_code,
+            )
+            return False, "mismatch"
+        if response.status_code == 429 or response.status_code >= 500:
+            logger.warning(
+                "Trace export for simulation_id=%s failed with retryable status=%s using key '%s'",
+                simulation_id,
+                response.status_code,
+                label,
+            )
+            return False, "retry"
+        logger.error(
+            "Trace export for simulation_id=%s failed with status=%s using key '%s': %s",
+            simulation_id,
+            response.status_code,
+            label,
+            response.text,
+        )
+        return False, "fatal"
+
+
+_trace_key_router = _TraceKeyRouter()
+
+
+def has_coval_api_keys() -> bool:
+    return _trace_key_router.has_keys()
+
+
+def export_otlp_payload(payload: dict, simulation_id: str) -> bool:
+    return _trace_key_router.export_payload(payload, simulation_id)
 
 # ── Span renamer ─────────────────────────────────────────────────────────────
 
@@ -90,25 +331,9 @@ class _CovalSpanRenamer(SpanProcessor):
 class _ContextualCovalExporter(SpanExporter):
     """Routes spans to simulation-specific exporters and bounded buffers."""
 
-    def __init__(self, api_key: str):
-        self._api_key = api_key
+    def __init__(self):
         self._lock = threading.RLock()
-        self._exporters: Dict[str, OTLPSpanExporter] = {}
         self._buffers: Dict[str, Deque[ReadableSpan]] = {}
-
-    def _get_or_create_exporter(self, simulation_id: str) -> OTLPSpanExporter:
-        exporter = self._exporters.get(simulation_id)
-        if exporter is None:
-            exporter = OTLPSpanExporter(
-                endpoint=COVAL_TRACES_ENDPOINT,
-                headers={
-                    "x-api-key": self._api_key,
-                    "X-Simulation-Id": simulation_id,
-                },
-                timeout=30,
-            )
-            self._exporters[simulation_id] = exporter
-        return exporter
 
     def _buffer_for_key(self, buffer_key: str) -> Deque[ReadableSpan]:
         buffer = self._buffers.get(buffer_key)
@@ -120,7 +345,6 @@ class _ContextualCovalExporter(SpanExporter):
     def activate(self, simulation_id: str, buffer_key: Optional[str]) -> None:
         """Start exporting spans with the given simulation ID."""
         with self._lock:
-            exporter = self._get_or_create_exporter(simulation_id)
             buffered = list(self._buffers.pop(buffer_key, ())) if buffer_key else []
         if buffered:
             logger.info(
@@ -128,18 +352,19 @@ class _ContextualCovalExporter(SpanExporter):
                 len(buffered),
                 simulation_id,
             )
-            exporter.export(buffered)
+            payload = _spans_to_otlp_payload(buffered)
+            if not export_otlp_payload(payload, simulation_id):
+                logger.error("Failed to flush buffered spans for simulation_id=%s", simulation_id)
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         dropped = 0
-        batches = []
+        grouped_batches: Dict[str, list[ReadableSpan]] = {}
         with self._lock:
-            grouped: Dict[str, list[ReadableSpan]] = {}
             for span in spans:
                 attributes = span.attributes or {}
                 simulation_id = attributes.get(_INTERNAL_SIMULATION_ID_ATTR)
                 if simulation_id:
-                    grouped.setdefault(str(simulation_id), []).append(span)
+                    grouped_batches.setdefault(str(simulation_id), []).append(span)
                     continue
 
                 buffer_key = str(
@@ -153,33 +378,23 @@ class _ContextualCovalExporter(SpanExporter):
                 if before == MAX_PREACTIVATION_BUFFER:
                     dropped += 1
 
-            for simulation_id, batch in grouped.items():
-                batches.append((self._get_or_create_exporter(simulation_id), batch))
-
         if dropped:
             logger.warning(
                 "Dropped %d oldest buffered span(s) before simulation ID activation",
                 dropped,
             )
 
-        for exporter, batch in batches:
-            result = exporter.export(batch)
-            if result is not SpanExportResult.SUCCESS:
-                return result
+        for simulation_id, batch in grouped_batches.items():
+            if not export_otlp_payload(_spans_to_otlp_payload(batch), simulation_id):
+                return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
-        with self._lock:
-            exporters = list(self._exporters.values())
-        return all(exporter.force_flush(timeout_millis) for exporter in exporters)
+        return True
 
     def shutdown(self) -> None:
         with self._lock:
-            exporters = list(self._exporters.values())
-            self._exporters.clear()
             self._buffers.clear()
-        for exporter in exporters:
-            exporter.shutdown()
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -194,11 +409,11 @@ def _begin_tracing_context() -> str:
 def setup_coval_tracing(service_name: str = "coval-agent") -> None:
     """Initialize OpenTelemetry tracing for Coval."""
     global _router
-    if not COVAL_API_KEY:
-        logger.warning("COVAL_API_KEY not set — tracing disabled")
+    if not has_coval_api_keys():
+        logger.warning("No Coval trace API keys configured — tracing disabled")
         return
     if _router is None:
-        _router = _ContextualCovalExporter(api_key=COVAL_API_KEY)
+        _router = _ContextualCovalExporter()
         resource = Resource.create({SERVICE_NAME: service_name})
         provider = TracerProvider(resource=resource)
         provider.add_span_processor(_CovalSpanRenamer())
@@ -307,4 +522,3 @@ def create_tool_call_span(name: str = "", call_id: str = "", arguments: str = ""
     for k, v in kwargs.items():
         span.set_attribute(k, v)
     return trace.use_span(span, end_on_exit=True)
-

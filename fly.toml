@@ -1,4 +1,4 @@
-app = "coval-vapi-agent-otel-test"
+app = "coval-vapi-agent-langfuse-test"
 primary_region = "sjc"
 
 [build]
